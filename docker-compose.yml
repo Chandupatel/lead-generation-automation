@@ -1,0 +1,193 @@
+version: "3.9"
+
+# ── Networks ──────────────────────────────────────────────────────
+networks:
+  fbip_net:
+    driver: bridge
+
+# ── Volumes ───────────────────────────────────────────────────────
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+
+# ── Shared env file ───────────────────────────────────────────────
+x-env: &env
+  env_file: .env
+  environment:
+    - DATABASE_URL=postgresql+asyncpg://fbip:fbip_password@postgres:5432/fbip_db
+    - REDIS_URL=redis://redis:6379/0
+    - CELERY_BROKER_URL=redis://redis:6379/1
+    - CELERY_RESULT_BACKEND=redis://redis:6379/2
+
+services:
+
+  # ── PostgreSQL ─────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: fbip_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fbip
+      POSTGRES_PASSWORD: fbip_password
+      POSTGRES_DB: fbip_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - fbip_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fbip -d fbip_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ──────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: fbip_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - fbip_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── FastAPI Application ────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: fbip_api
+    restart: unless-stopped
+    <<: *env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./credentials:/app/credentials:ro
+      - ./logs:/app/logs
+    networks:
+      - fbip_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "
+        alembic upgrade head &&
+        uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --log-level info
+      "
+
+  # ── Celery Worker ──────────────────────────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: fbip_worker
+    restart: unless-stopped
+    <<: *env
+    volumes:
+      - ./credentials:/app/credentials:ro
+      - ./logs:/app/logs
+    networks:
+      - fbip_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      celery -A app.workers.celery_app worker
+        --loglevel=info
+        --concurrency=4
+        --queues=scraping,email_send,followup,ai_classify,sheets_sync,dlq
+        --hostname=worker@%%h
+
+  # ── Celery Beat Scheduler ──────────────────────────────────────
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: fbip_beat
+    restart: unless-stopped
+    <<: *env
+    volumes:
+      - ./credentials:/app/credentials:ro
+    networks:
+      - fbip_net
+    depends_on:
+      - redis
+      - worker
+    command: >
+      celery -A app.workers.celery_app beat
+        --loglevel=info
+        --scheduler=celery.beat:PersistentScheduler
+        --schedule=/tmp/celerybeat-schedule
+
+  # ── Flower Task Monitor ────────────────────────────────────────
+  flower:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: fbip_flower
+    restart: unless-stopped
+    <<: *env
+    ports:
+      - "5555:5555"
+    networks:
+      - fbip_net
+    depends_on:
+      - redis
+    command: >
+      celery -A app.workers.celery_app flower
+        --port=5555
+        --broker_api=redis://redis:6379/1
+
+  # ── Prometheus ────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: fbip_prometheus
+    restart: unless-stopped
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - fbip_net
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=30d"
+
+  # ── Grafana ───────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: fbip_grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: http://localhost:3000
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infrastructure/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - fbip_net
+    depends_on:
+      - prometheus

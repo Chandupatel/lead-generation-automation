@@ -1,0 +1,148 @@
+version: "3.9"
+
+# Production Docker Compose — used as an override or standalone for prod deployments
+# Usage: docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+networks:
+  fbip_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+
+x-prod-env: &prod-env
+  APP_ENV: production
+  APP_DEBUG: "false"
+
+services:
+
+  postgres:
+    image: postgres:15-alpine
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fbip}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-fbip_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - fbip_net
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fbip}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # No ports exposed — internal only in production
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --requirepass ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    networks:
+      - fbip_net
+    deploy:
+      resources:
+        limits:
+          memory: 640M
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    image: ${ECR_IMAGE:-fbip-automation:latest}
+    restart: always
+    <<: *prod-env
+    env_file: .env.production
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./credentials:/app/credentials:ro
+    networks:
+      - fbip_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 512M
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+    command: >
+      sh -c "
+        alembic upgrade head &&
+        uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
+          --log-level warning --no-access-log
+      "
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  worker:
+    image: ${ECR_IMAGE:-fbip-automation:latest}
+    restart: always
+    <<: *prod-env
+    env_file: .env.production
+    volumes:
+      - ./credentials:/app/credentials:ro
+    networks:
+      - fbip_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 1G
+    command: >
+      celery -A app.workers.celery_app worker
+        --loglevel=warning
+        --concurrency=4
+        --queues=scraping,email_send,followup,ai_classify,sheets_sync,dlq
+        --hostname=worker@%%h
+        --without-gossip
+        --without-mingle
+
+  beat:
+    image: ${ECR_IMAGE:-fbip-automation:latest}
+    restart: always
+    <<: *prod-env
+    env_file: .env.production
+    networks:
+      - fbip_net
+    depends_on:
+      - redis
+    deploy:
+      replicas: 1   # ALWAYS exactly 1 — multiple beats = duplicate scheduled tasks
+      resources:
+        limits:
+          memory: 256M
+    command: >
+      celery -A app.workers.celery_app beat
+        --loglevel=warning
+        --scheduler=celery.beat:PersistentScheduler
+        --schedule=/tmp/celerybeat-schedule
