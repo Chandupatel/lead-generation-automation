@@ -15,6 +15,8 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import CurrentUser, Pagination, require_permission
 from app.api.schemas import (
+    CaseStudyResearchRequest,
+    CaseStudyResearchResponse,
     AnalyticsOverview,
     CampaignDetailResponse,
     CampaignResponse,
@@ -390,6 +392,45 @@ async def replay_dlq(
 
     return MessageResponse(message=f"Replayed {replayed} DLQ item(s)")
 
+
+
+
+@admin_router.post("/research/case-study", response_model=CaseStudyResearchResponse)
+async def trigger_case_study_research(
+    body: CaseStudyResearchRequest,
+    user: CurrentUser,
+    _: None = Depends(require_permission("*")),   # Admin only
+):
+    """
+    Phase 5 — trigger on-demand case-study research for Toptal / Arc.dev / Gun.io.
+
+    Extracts client company names from public case-study pages and saves them as
+    warm leads (warm_lead=True, status=NEEDS_REVIEW). A human must review and
+    promote each lead before any email is sent.
+
+    This endpoint is admin-only and not on the automated beat schedule because:
+    - Case-study pages update infrequently (monthly at best)
+    - Results require human enrichment (website, email, country verification)
+    - Volume is low (tens of leads, not hundreds)
+
+    See docs/decisions/ADR-001-talent-marketplaces-descoped.md for full rationale.
+    """
+    from app.workers.tasks.research_tasks import run_case_study_research_task
+    task = run_case_study_research_task.apply_async(
+        kwargs={
+            "platforms": body.platforms,
+            "country": body.country,
+        }
+    )
+    platforms = body.platforms or ["toptal", "arc_dev", "gun_io"]
+    return CaseStudyResearchResponse(
+        task_id=task.id,
+        message=(
+            f"Case-study research started for: {', '.join(platforms)}. "
+            f"Results will land in NEEDS_REVIEW for human review."
+        ),
+        platforms=platforms,
+    )
 
 @admin_router.get("/health")
 async def health_check(db: AsyncSession = Depends(get_db)):

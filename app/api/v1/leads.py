@@ -19,8 +19,10 @@ from app.api.schemas import (
     LeadListResponse,
     LeadResponse,
     LeadStatusUpdate,
+    LeadRescoreResponse,
     LeadSuppressRequest,
     MessageResponse,
+    ScoringConfigUpdate,
 )
 from app.db.models import (
     CampaignStatusEnum,
@@ -42,12 +44,14 @@ async def list_leads(
     user: CurrentUser,
     pagination: Pagination,
     db: AsyncSession = Depends(get_db),
-    country: Optional[str] = Query(None, pattern="^(USA|UK)$"),
+    country: Optional[str] = Query(None, pattern="^(USA|UK|EU|DE|FR|NL|BE|ES)$"),
     source: Optional[str] = Query(None),
     has_email: Optional[bool] = Query(None),
     suppressed: Optional[bool] = Query(None),
     search: Optional[str] = Query(None, max_length=100),
     campaign_status: Optional[str] = Query(None),
+    quality_tier: Optional[str] = Query(None, pattern="^(high|medium|low|reject)$"),
+    min_score: Optional[float] = Query(None, ge=0, le=100),
 ):
     """List leads with filtering and pagination."""
     query = select(Lead)
@@ -72,11 +76,23 @@ async def list_leads(
                 Lead.website_domain.ilike(pattern),
             )
         )
+    if quality_tier:
+        query = query.where(Lead.quality_tier == quality_tier)
+    if min_score is not None:
+        query = query.where(Lead.quality_score >= min_score)
     if campaign_status:
-        query = query.join(
-            OutreachCampaign, OutreachCampaign.lead_id == Lead.id
-        ).where(OutreachCampaign.status == campaign_status)
+        # BUG-006 fix: use EXISTS subquery instead of JOIN to avoid duplicate Lead rows
+        from sqlalchemy import exists
+        query = query.where(
+            exists(
+                select(OutreachCampaign.id).where(
+                    OutreachCampaign.lead_id == Lead.id,
+                    OutreachCampaign.status == campaign_status,
+                ).correlate(Lead)
+            )
+        )
 
+    # BUG-007 fix: count before applying pagination; subquery now correct
     total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
 
     query = query.order_by(Lead.created_at.desc()).offset(
@@ -127,6 +143,9 @@ async def create_lead(
         founded_year=body.founded_year,
         services_offered=body.services_offered or [],
         dedup_hash=dedup_hash,
+        # DATA-003 fix: persist Phase 5 warm-lead fields
+        warm_lead=getattr(body, 'warm_lead', False),
+        manual_research_notes=getattr(body, 'manual_research_notes', None),
     )
     db.add(lead)
     await db.flush()
@@ -215,6 +234,79 @@ async def suppress_lead(
     )
 
     return MessageResponse(message=f"Lead suppressed. Reason: {body.reason}")
+
+
+@router.post("/{lead_id}/rescore", response_model=LeadRescoreResponse)
+async def rescore_lead(
+    lead_id: uuid.UUID,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_permission("leads:write")),
+):
+    """Re-trigger quality scoring for one lead (req §3.6)."""
+    lead = await db.get(Lead, lead_id)
+    if not lead:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
+
+    from app.workers.tasks.scoring_tasks import rescore_lead_task
+    task = rescore_lead_task.apply_async(args=[str(lead_id)])
+    # Return the synchronous result (task is fast, under 5s)
+    try:
+        result = task.get(timeout=10)
+    except Exception:
+        result = {"lead_id": str(lead_id), "score": None, "tier": None, "campaign_status": None}
+    return LeadRescoreResponse(**result)
+
+
+@router.patch("/admin/scoring-config", response_model=MessageResponse)
+async def update_scoring_config(
+    body: ScoringConfigUpdate,
+    user: CurrentUser,
+    _: None = Depends(require_permission("*")),  # Admin only
+):
+    """
+    Adjust scoring weights/thresholds without redeploy (req §3.6).
+    Updates the live environment variables for the running process.
+    Note: changes are in-process only and do not persist across restarts
+    unless the deployment env is updated separately.
+    """
+    import json as _json
+    from app.core.config import settings as _settings
+    from app.api.deps import get_redis
+
+    updated: dict = {}
+    if body.min_score is not None:
+        _settings.LEAD_QUALITY_MIN_SCORE = body.min_score
+        updated["LEAD_QUALITY_MIN_SCORE"] = body.min_score
+    if body.target_employee_min is not None:
+        _settings.LEAD_TARGET_EMPLOYEE_MIN = body.target_employee_min
+        updated["LEAD_TARGET_EMPLOYEE_MIN"] = body.target_employee_min
+    if body.target_employee_max is not None:
+        _settings.LEAD_TARGET_EMPLOYEE_MAX = body.target_employee_max
+        updated["LEAD_TARGET_EMPLOYEE_MAX"] = body.target_employee_max
+    if body.weights is not None:
+        _settings.LEAD_SCORING_WEIGHTS = _json.dumps(body.weights)
+        updated["LEAD_SCORING_WEIGHTS"] = body.weights
+
+    # BUG-005 fix: Publish config change to Redis so workers can pick it up.
+    # Workers must subscribe to fbip:config:updates and reload settings.
+    # Note: this only updates the current API process and Redis broadcast.
+    # Celery workers need to be restarted or implement config-reload subscription
+    # for changes to take full effect across all processes.
+    try:
+        r = get_redis()
+        await r.publish("fbip:config:updates", _json.dumps(updated))
+    except Exception as e:
+        from app.core.logging import get_logger
+        get_logger(__name__).warning("config_broadcast_failed", error=str(e))
+
+    return MessageResponse(
+        message=(
+            f"Scoring config updated in this API process: {list(updated.keys())}. "
+            f"WARNING: Celery workers require restart to apply changes. "
+            f"Publish broadcasted to fbip:config:updates channel."
+        )
+    )
 
 
 @router.delete("/{lead_id}", response_model=MessageResponse)

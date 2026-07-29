@@ -89,12 +89,29 @@ def manager_token() -> str:
 
 
 @pytest.fixture
-def auth_headers(admin_token) -> dict:
+def auth_headers(admin_token, admin_user) -> dict:
+    # BUG-003 fix: ensure admin_user is in DB before using the token
+    # get_current_user does a DB lookup, so the user must exist
     return {"Authorization": f"Bearer {admin_token}"}
 
 
+@pytest_asyncio.fixture
+async def manager_user(db: AsyncSession) -> User:
+    user = User(
+        email="manager@fbip.co",
+        hashed_password=hash_password("supersecretpassword123"),
+        full_name="FBIP Manager",
+        role=UserRoleEnum.CAMPAIGN_MANAGER,
+        is_active=True,
+    )
+    db.add(user)
+    await db.flush()
+    return user
+
+
 @pytest.fixture
-def manager_headers(manager_token) -> dict:
+def manager_headers(manager_token, manager_user) -> dict:
+    # BUG-003 fix: ensure manager_user is in DB before using the token
     return {"Authorization": f"Bearer {manager_token}"}
 
 

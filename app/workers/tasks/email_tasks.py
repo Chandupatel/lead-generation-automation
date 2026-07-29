@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import datetime, timezone
+from typing import Optional
 from celery import shared_task
 from celery.utils.log import get_task_logger
 from sqlalchemy import select, update
@@ -53,28 +54,31 @@ def process_initial_emails_task(self) -> dict:
     """
     async def _run():
         sender = _get_sender()
-        current = await sender.get_daily_sent_count()
-        remaining = settings.EMAIL_DAILY_LIMIT - current
+        try:
+            current = await sender.get_daily_sent_count()
+            remaining = settings.EMAIL_DAILY_LIMIT - current
 
-        if remaining <= 0:
-            logger.info("daily_email_limit_reached", limit=settings.EMAIL_DAILY_LIMIT)
-            return {"sent": 0, "skipped": "daily_limit_reached"}
+            if remaining <= 0:
+                logger.info("daily_email_limit_reached", limit=settings.EMAIL_DAILY_LIMIT)
+                return {"sent": 0, "skipped": "daily_limit_reached"}
 
-        async with get_db_context() as db:
-            campaigns = await get_campaigns_needing_initial_email(db, limit=remaining)
+            async with get_db_context() as db:
+                campaigns = await get_campaigns_needing_initial_email(db, limit=remaining)
 
-        logger.info(f"Processing {len(campaigns)} initial emails")
-        dispatched = 0
+            logger.info(f"Processing {len(campaigns)} initial emails")
+            dispatched = 0
 
-        for campaign in campaigns:
-            send_initial_email_task.apply_async(
-                args=[str(campaign.id)],
-                countdown=dispatched * 5,  # Stagger task submission
-            )
-            dispatched += 1
+            for campaign in campaigns:
+                send_initial_email_task.apply_async(
+                    args=[str(campaign.id)],
+                    countdown=dispatched * 5,  # Stagger task submission
+                )
+                dispatched += 1
 
-        await sender._redis.aclose()
-        return {"dispatched": dispatched}
+            return {"dispatched": dispatched}
+        finally:
+            # BUG-010 fix: always close Redis regardless of exception path
+            await sender._redis.aclose()
 
     return asyncio.run(_run())
 
@@ -117,6 +121,30 @@ def send_initial_email_task(self, campaign_id: str) -> dict:
                 await sender._redis.aclose()
                 return {"skipped": "daily_limit"}
 
+            # Build tech stack summary for email personalisation (req §4.7)
+            tech_stack_summary: Optional[str] = None
+            try:
+                from sqlalchemy import select as _select
+                from app.db.models import TechStackProfile
+                profile = await db.scalar(
+                    _select(TechStackProfile).where(TechStackProfile.lead_id == lead.id)
+                )
+                if profile and not profile.scan_error:
+                    from app.modules.enrichment.tech_stack import TechStackResult
+                    ts = TechStackResult(
+                        cms=profile.cms,
+                        frontend_framework=profile.frontend_framework,
+                        hosting_provider=profile.hosting_provider,
+                        ecommerce_platform=profile.ecommerce_platform,
+                        analytics_tools=profile.analytics_tools or [],
+                        detected_technologies=profile.detected_technologies or [],
+                        is_outdated_signal=profile.is_outdated_signal,
+                    )
+                    tech_stack_summary = ts.human_summary() or None
+            except Exception as _ts_err:
+                logger.warning(f"tech_stack_summary_fetch_failed: {_ts_err}")
+                # Graceful fallback — send generic email (req §4.7)
+
             # Generate personalized email
             personalized = await generate_cold_email(
                 company_name=lead.company_name,
@@ -125,9 +153,15 @@ def send_initial_email_task(self, campaign_id: str) -> dict:
                 country=lead.country,
                 employee_count=lead.employee_count_raw,
                 founded_year=lead.founded_year,
+                tech_stack_summary=tech_stack_summary,
             )
 
             try:
+                # BUG-004 fix: GDPR flag passed to sender so it handles
+                # unsubscribe URL substitution correctly there (not here).
+                from app.modules.email_agent.deliverability import is_gdpr_country
+                is_eu = is_gdpr_country(str(lead.country))
+
                 message_id = await sender.send_email(
                     to_email=lead.primary_email,
                     subject=personalized.selected_subject,
@@ -135,6 +169,7 @@ def send_initial_email_task(self, campaign_id: str) -> dict:
                     lead_id=str(lead.id),
                     campaign_id=campaign_id,
                     email_type="initial",
+                    is_gdpr_country=is_eu,
                 )
 
                 # Record the sent email

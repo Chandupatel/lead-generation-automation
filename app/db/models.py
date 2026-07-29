@@ -21,7 +21,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -38,12 +38,25 @@ class Base(DeclarativeBase):
 class CountryEnum(str, PyEnum):
     USA = "USA"
     UK = "UK"
+    # EU / individual EU countries added for Sortlist support (req §5.2)
+    EU = "EU"    # generic EU (Sortlist default)
+    DE = "DE"
+    FR = "FR"
+    NL = "NL"
+    BE = "BE"
+    ES = "ES"
 
 
 class SourcePlatformEnum(str, PyEnum):
     YELP = "yelp"
     YELLOWPAGES = "yellowpages"
     CLUTCH = "clutch"
+    GOODFIRMS = "goodfirms"
+    TOPDEVELOPERS = "topdevelopers"
+    DESIGNRUSH = "designrush"     # Phase 4
+    SORTLIST = "sortlist"           # Phase 4 (EU marketplace)
+    # toptal / arc_dev / gun_io intentionally omitted pending the scope
+    # decision in req §2.6-2.8 — they are supply-side talent marketplaces.
     MANUAL = "manual"
 
 
@@ -59,6 +72,7 @@ class CampaignStatusEnum(str, PyEnum):
     UNSUBSCRIBED = "unsubscribed"
     BOUNCED = "bounced"
     PAUSED = "paused"
+    NEEDS_REVIEW = "needs_review"  # scored below threshold, awaiting human review (req §3.5)
 
 
 class ReplyClassificationEnum(str, PyEnum):
@@ -125,6 +139,22 @@ class Lead(Base):
     employee_count_raw: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     founded_year: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     services_offered: Mapped[Optional[List[str]]] = mapped_column(ARRAY(Text), nullable=True)
+    # Directory-sourced enrichment (req §2.9) — all nullable, backward compatible
+    hourly_rate_range: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    min_project_size: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    tech_specializations: Mapped[Optional[List[str]]] = mapped_column(ARRAY(Text), nullable=True)
+    team_size_range: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    # Lead quality scoring (req §3.4) — all nullable; populated by LeadScorer
+    quality_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    quality_score_breakdown: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    quality_tier: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    scored_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Also add rating/review_count populated by new scrapers (goodfirms etc.)
+    rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    review_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Phase 5 — warm lead fields (case-study research workflow)
+    warm_lead: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    manual_research_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     dedup_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     suppressed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     suppression_reason: Mapped[Optional[SuppressionReasonEnum]] = mapped_column(
@@ -139,6 +169,11 @@ class Lead(Base):
     )
 
     # Relationships
+    tech_stack: Mapped[Optional["TechStackProfile"]] = relationship(
+        "TechStackProfile", back_populates=None, uselist=False,
+        cascade="all, delete-orphan",
+        primaryjoin="Lead.id == foreign(TechStackProfile.lead_id)",
+    )
     campaigns: Mapped[List["OutreachCampaign"]] = relationship(
         back_populates="lead", cascade="all, delete-orphan"
     )
@@ -411,3 +446,39 @@ class DLQItem(Base):
 
     def __repr__(self) -> str:
         return f"<DLQItem {self.task_name} retries={self.retry_count}>"
+
+
+class TechStackProfile(Base):
+    """
+    Detected technology stack for a lead's website — req §4.5.
+
+    One-to-one with Lead (a lead can only have one current stack profile;
+    re-scanning overwrites the existing row via upsert in the task).
+    """
+    __tablename__ = "tech_stack_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    lead_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("leads.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,   # one profile per lead
+        index=True,
+    )
+    cms: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    frontend_framework: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    hosting_provider: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    ecommerce_platform: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    analytics_tools: Mapped[Optional[List[str]]] = mapped_column(ARRAY(Text), nullable=True)
+    detected_technologies: Mapped[Optional[List[str]]] = mapped_column(ARRAY(Text), nullable=True)
+    is_outdated_signal: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    scan_method: Mapped[str] = mapped_column(String(20), default="wappalyzer", nullable=False)
+    scan_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    scanned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+    def __repr__(self) -> str:
+        return f"<TechStackProfile lead={self.lead_id} cms={self.cms}>"

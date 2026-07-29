@@ -23,6 +23,9 @@ celery_app = Celery(
         "app.workers.tasks.followup_tasks",
         "app.workers.tasks.ai_tasks",
         "app.workers.tasks.sync_tasks",
+        "app.workers.tasks.scoring_tasks",
+        "app.workers.tasks.enrichment_tasks",
+        "app.workers.tasks.research_tasks",
     ],
 )
 
@@ -36,6 +39,7 @@ QUEUES = (
     Queue("ai_classify",default_exchange, routing_key="ai_classify"),
     Queue("sheets_sync",default_exchange, routing_key="sheets_sync"),
     Queue("dlq",        default_exchange, routing_key="dlq"),
+    Queue("enrichment", default_exchange, routing_key="enrichment"),
 )
 
 # ── Configuration ─────────────────────────────────────────────────
@@ -60,6 +64,9 @@ celery_app.conf.update(
         "app.workers.tasks.followup_tasks.*": {"queue": "followup"},
         "app.workers.tasks.ai_tasks.*": {"queue": "ai_classify"},
         "app.workers.tasks.sync_tasks.*": {"queue": "sheets_sync"},
+        "app.workers.tasks.scoring_tasks.*": {"queue": "enrichment"},
+        "app.workers.tasks.enrichment_tasks.*": {"queue": "enrichment"},
+        "app.workers.tasks.research_tasks.*": {"queue": "enrichment"},
     },
 
     # Retry / reliability

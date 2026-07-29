@@ -21,17 +21,60 @@ from app.modules.ai_engine.provider import call_ai
 logger = get_logger(__name__)
 
 # RFC 5322-ish email regex (practical)
-EMAIL_REGEX = re.compile(
-    r"(?<![=@\w])"
-    r"([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+"
-    r"@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
-    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)"
-    r"(?![=@\w])",
+# Image/binary file extensions that are never valid email TLDs
+_IMAGE_EXTENSIONS = frozenset({
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "bmp", "tiff",
+    "css", "js", "json", "xml", "pdf", "zip", "tar", "gz", "mp4", "mp3",
+    "woff", "woff2", "ttf", "eot", "otf",
+})
+
+_BLOCKED_TLDS_RE = re.compile(
+    r"\.(png|jpg|jpeg|gif|svg|webp|ico|bmp|tiff|pdf|zip|gz|mp4|mp3|"
+    r"css|js|json|woff2?|ttf|eot|otf)$",
     re.IGNORECASE,
 )
 
+_EMAIL_REGEX_BASE = re.compile(
+    r"(?<![=@\w])"
+    r"([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+"
+    r"@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    r"(?:\.[a-zA-Z]{2,})+)"
+)
+
+class _EmailRegexWrapper:
+    """Wraps the compiled email regex to post-filter image/binary TLD false positives."""
+    def __init__(self, raw):
+        self._raw = raw
+        self.pattern = raw.pattern
+
+    def findall(self, text: str):
+        return [m for m in self._raw.findall(text) if not _BLOCKED_TLDS_RE.search(m)]
+
+    def search(self, text: str):
+        for m in self.findall(text):
+            import re as _re
+            return _re.search(re.escape(m), text)
+        return None
+
+    def finditer(self, text: str):
+        import re as _re
+        for m in self.findall(text):
+            yield from _re.finditer(_re.escape(m), text)
+
+    def sub(self, repl, text: str):
+        return self._raw.sub(repl, text)
+
+
+EMAIL_REGEX = _EmailRegexWrapper(_EMAIL_REGEX_BASE)
+
+
 GENERIC_PREFIXES = {"noreply", "no-reply", "donotreply", "mailer-daemon", "postmaster"}
-PREFERRED_PREFIXES = {"hello", "hi", "contact", "info", "team", "sales", "business", "inquiries", "partnerships"}
+# Ordered by descending preference — first match wins
+PREFERRED_PREFIXES = (
+    "hello", "hi", "contact",
+    "info", "team", "business",
+    "inquiries", "partnerships", "sales",
+)
 
 CONTACT_PAGE_PATHS = [
     "/contact", "/contact-us", "/get-in-touch", "/about", "/about-us",
@@ -221,11 +264,12 @@ def _select_primary(emails: Set[str]) -> Optional[str]:
     if not valid:
         return None
 
-    # Prefer contact-type prefixes
-    for email in valid:
-        prefix = email.split("@")[0].lower()
-        if prefix in PREFERRED_PREFIXES:
-            return email
+    # Prefer contact-type prefixes — iterate priority list in order so
+    # "hello" always beats "sales", "contact" always beats "info"
+    for pref in PREFERRED_PREFIXES:
+        for email in sorted(valid):
+            if email.split("@")[0].lower() == pref:
+                return email
 
     # Filter out noreply etc.
     non_generic = {e for e in valid if e.split("@")[0].lower() not in GENERIC_PREFIXES}
@@ -277,3 +321,7 @@ async def _fetch_html(client: httpx.AsyncClient, url: str) -> str:
     response = await client.get(url, timeout=10.0)
     response.raise_for_status()
     return response.text
+
+
+# Backward-compat re-export (extract_domain lives in lead_service)
+from app.modules.scraper.lead_service import extract_domain  # noqa: F401

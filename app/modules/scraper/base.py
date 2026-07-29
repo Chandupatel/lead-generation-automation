@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import List, Optional
-from urllib.parse import urlparse
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
 
+import httpx
 import tldextract
 from fake_useragent import UserAgent
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
@@ -47,11 +50,119 @@ class ScrapedLead:
     services_offered: List[str] = field(default_factory=list)
     rating: Optional[float] = None
     review_count: Optional[int] = None
+    # ── Directory-sourced enrichment fields (req §2.9) ────────────
+    hourly_rate_range: Optional[str] = None      # e.g. "$50-$99/hr"
+    min_project_size: Optional[str] = None       # e.g. "$10,000+"
+    tech_specializations: List[str] = field(default_factory=list)
+    team_size_range: Optional[str] = None
 
     @property
     def website_domain(self) -> str:
         extracted = tldextract.extract(self.website_url)
         return f"{extracted.domain}.{extracted.suffix}".lower()
+
+
+# ── robots.txt support (req §5.4) ────────────────────────────────
+#
+# Policy:
+#   * 2xx robots.txt  → parse and obey.
+#   * 4xx robots.txt  → no rules published, treat as allow-all (RFC 9309 §2.3.1.3).
+#   * 5xx / network   → FAIL CLOSED. We do not scrape a site we cannot verify.
+#                       RFC 9309 says a crawler *may* treat 5xx as full disallow;
+#                       for a commercial scraper that is the defensible choice.
+#
+# Results are cached per-origin for ROBOTS_CACHE_TTL_S so we fetch robots.txt
+# once per origin per run rather than once per request.
+
+ROBOTS_CACHE_TTL_S = 3600
+ROBOTS_FETCH_TIMEOUT_S = 10.0
+ROBOTS_USER_AGENT = "*"
+
+# origin -> (RobotFileParser | None, fetched_at, allow_all_fallback)
+_robots_cache: Dict[str, Tuple[Optional[RobotFileParser], float, bool]] = {}
+_robots_lock = asyncio.Lock()
+
+
+def _origin_of(url: str) -> str:
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+async def _load_robots(origin: str) -> Tuple[Optional[RobotFileParser], bool]:
+    """
+    Fetch and parse /robots.txt for an origin.
+    Returns (parser, allow_all). allow_all=True means "no rules, everything permitted".
+    Raises nothing — network failures return (None, False) i.e. deny.
+    """
+    robots_url = urljoin(origin, "/robots.txt")
+    try:
+        async with httpx.AsyncClient(
+            timeout=ROBOTS_FETCH_TIMEOUT_S, follow_redirects=True
+        ) as client:
+            resp = await client.get(
+                robots_url, headers={"User-Agent": random.choice(USER_AGENTS)}
+            )
+    except Exception as e:
+        logger.warning("robots_fetch_failed", origin=origin, error=str(e))
+        return None, False
+
+    if 400 <= resp.status_code < 500:
+        logger.info("robots_not_published", origin=origin, status=resp.status_code)
+        return None, True
+
+    if resp.status_code >= 500:
+        logger.warning("robots_server_error", origin=origin, status=resp.status_code)
+        return None, False
+
+    parser = RobotFileParser()
+    try:
+        parser.parse(resp.text.splitlines())
+    except Exception as e:
+        logger.warning("robots_parse_failed", origin=origin, error=str(e))
+        return None, False
+
+    return parser, False
+
+
+async def check_robots_allowed(url: str, user_agent: str = ROBOTS_USER_AGENT) -> bool:
+    """
+    Return True if `url` may be fetched according to the origin's robots.txt.
+
+    Shared helper used by *all* scrapers (req §5.4). Caches per-origin.
+    Fails closed on network/5xx errors — see policy note above.
+    """
+    origin = _origin_of(url)
+    if not origin.startswith("http"):
+        return False
+
+    now = time.monotonic()
+    async with _robots_lock:
+        cached = _robots_cache.get(origin)
+        if cached and (now - cached[1]) < ROBOTS_CACHE_TTL_S:
+            parser, _, allow_all = cached
+        else:
+            parser, allow_all = await _load_robots(origin)
+            _robots_cache[origin] = (parser, now, allow_all)
+
+    if allow_all:
+        return True
+    if parser is None:
+        return False
+
+    try:
+        allowed = parser.can_fetch(user_agent, url)
+    except Exception as e:
+        logger.warning("robots_can_fetch_failed", url=url, error=str(e))
+        return False
+
+    if not allowed:
+        logger.info("robots_disallowed", url=url)
+    return allowed
+
+
+def clear_robots_cache() -> None:
+    """Test helper — drop all cached robots.txt decisions."""
+    _robots_cache.clear()
 
 
 class BaseScraper(ABC):
@@ -139,10 +250,26 @@ class BaseScraper(ABC):
         """Wait a random duration to simulate human timing."""
         await asyncio.sleep(random.uniform(min_s, max_s))
 
+    async def check_robots_allowed(self, url: str) -> bool:
+        """Instance-level wrapper around the shared robots.txt check."""
+        return await check_robots_allowed(url)
+
     async def safe_navigate(
         self, page: Page, url: str, wait_until: str = "domcontentloaded"
     ) -> bool:
-        """Navigate with error handling and timeout."""
+        """
+        Navigate with error handling and timeout.
+
+        Enforces robots.txt before every request (req §5.4). Because every
+        existing scraper already routes through this method, the three legacy
+        scrapers (yelp, clutch, yellowpages) inherit enforcement for free.
+        """
+        if settings.SCRAPER_RESPECT_ROBOTS and not await check_robots_allowed(url):
+            logger.warning(
+                "navigation_blocked_by_robots", platform=self.platform_name, url=url
+            )
+            return False
+
         try:
             await page.goto(url, wait_until=wait_until, timeout=settings.SCRAPER_PAGE_TIMEOUT_MS)
             await self.random_delay(1.0, 2.5)

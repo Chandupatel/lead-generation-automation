@@ -126,6 +126,10 @@ async def upsert_lead(
         employee_count_raw=scraped.employee_count_raw,
         founded_year=scraped.founded_year,
         services_offered=scraped.services_offered or [],
+        hourly_rate_range=scraped.hourly_rate_range,
+        min_project_size=scraped.min_project_size,
+        tech_specializations=scraped.tech_specializations or [],
+        team_size_range=scraped.team_size_range,
         dedup_hash=dedup_hash,
         email_valid=email_valid,
         suppressed=False,
@@ -157,18 +161,42 @@ async def upsert_lead(
 async def _fuzzy_name_exists(
     db: AsyncSession, company_name: str, country: str
 ) -> bool:
-    """Check for near-duplicate company names using Levenshtein distance."""
-    # Only check recent companies in same country to keep this fast
-    result = await db.execute(
-        select(Lead.company_name).where(Lead.country == country).limit(500)
-    )
-    existing_names = [row[0] for row in result.fetchall()]
-    name_lower = company_name.lower()
+    """
+    PERF-001 fix: Use PostgreSQL similarity() for fast fuzzy name matching
+    instead of loading all company names into Python memory.
 
-    for existing in existing_names:
-        if levenshtein_distance(name_lower, existing.lower()) < 3:
-            return True
-    return False
+    Falls back to limited Python scan if pg_trgm is unavailable.
+    pg_trgm must be installed: CREATE EXTENSION IF NOT EXISTS pg_trgm;
+    """
+    from sqlalchemy import text
+    try:
+        # Use pg_trgm similarity — fast index scan if index exists
+        result = await db.scalar(
+            text(
+                "SELECT EXISTS("
+                "  SELECT 1 FROM leads "
+                "  WHERE country = :country "
+                "  AND similarity(lower(company_name), lower(:name)) > 0.7 "
+                "  LIMIT 1"
+                ")"
+            ),
+            {"country": country, "name": company_name},
+        )
+        return bool(result)
+    except Exception:
+        # pg_trgm not available — fall back to limited Python scan (max 200 rows)
+        result = await db.execute(
+            select(Lead.company_name)
+            .where(Lead.country == country)
+            .order_by(Lead.created_at.desc())
+            .limit(200)
+        )
+        existing_names = [row[0] for row in result.fetchall()]
+        name_lower = company_name.lower()
+        for existing in existing_names:
+            if levenshtein_distance(name_lower, existing.lower()) < 3:
+                return True
+        return False
 
 
 async def _is_suppressed(db: AsyncSession, email: str) -> bool:

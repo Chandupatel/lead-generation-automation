@@ -106,6 +106,7 @@ class EmailSender:
         first_name: Optional[str] = None,
         in_reply_to: Optional[str] = None,  # For threading follow-ups
         references: Optional[str] = None,
+        is_gdpr_country: bool = False,  # BUG-004 fix: controls GDPR footer injection
     ) -> str:
         """
         Send a single email. Returns the Gmail Message-ID.
@@ -196,12 +197,12 @@ class EmailSender:
             f"?cid={campaign_id}&lid={lead_id}&type=open"
         )
 
-        # Plain text version
-        plain_body = self._add_footer_plain(body, unsub_url, first_name)
+        # Plain text version (with optional GDPR footer using real unsub_url)
+        plain_body = self._add_footer_plain(body, unsub_url, first_name, is_gdpr_country)
         msg.attach(MIMEText(plain_body, "plain", "utf-8"))
 
         # HTML version with tracking pixel
-        html_body = self._build_html(body, unsub_url, tracking_url, first_name)
+        html_body = self._build_html(body, unsub_url, tracking_url, first_name, is_gdpr_country)
         msg.attach(MIMEText(html_body, "html", "utf-8"))
 
         # RFC 2369 unsubscribe header
@@ -210,7 +211,9 @@ class EmailSender:
 
         return msg
 
-    def _add_footer_plain(self, body: str, unsub_url: str, first_name: Optional[str]) -> str:
+    def _add_footer_plain(
+        self, body: str, unsub_url: str, first_name: Optional[str], is_gdpr: bool = False
+    ) -> str:
         salutation = f"Hi {first_name}," if first_name else "Hi,"
         footer = (
             f"\n\n---\n"
@@ -218,6 +221,15 @@ class EmailSender:
             f"{settings.FBIP_COMPANY_ADDRESS}\n\n"
             f"To unsubscribe from future emails: {unsub_url}"
         )
+        if is_gdpr:
+            # BUG-004 fix: GDPR disclosure with real unsubscribe URL substituted here
+            footer += (
+                f"\n\nThis email was sent by FBIP. Your business contact details "
+                f"were sourced from a public business directory and are processed on the "
+                f"lawful basis of legitimate interest (GDPR Art. 6(1)(f)) for B2B "
+                f"outreach purposes. You have the right to object to this processing at "
+                f"any time. To unsubscribe or request erasure of your data: {unsub_url}"
+            )
         return f"{salutation}\n\n{body}{footer}"
 
     def _build_html(
@@ -226,6 +238,7 @@ class EmailSender:
         unsub_url: str,
         tracking_url: str,
         first_name: Optional[str],
+        is_gdpr: bool = False,
     ) -> str:
         salutation = f"Hi {first_name}," if first_name else "Hi,"
         body_html = body.replace("\n", "<br>")

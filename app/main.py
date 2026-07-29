@@ -40,6 +40,10 @@ async def lifespan(app: FastAPI):
     setup_logging()
     logger.info("fbip_starting", env=settings.APP_ENV)
 
+    # Validate secrets are not running with insecure defaults (SEC-005)
+    from app.core.security import validate_secrets
+    validate_secrets()
+
     # Set static metrics
     app_info.info({
         "version": "1.0.0",

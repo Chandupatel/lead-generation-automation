@@ -60,8 +60,17 @@ async def generate_cold_email(
     employee_count: Optional[str] = None,
     founded_year: Optional[int] = None,
     first_name: Optional[str] = None,
+    tech_stack_summary: Optional[str] = None,  # req §4.7 — Phase 3 fills this
 ) -> PersonalizedEmail:
-    """Generate a fully personalized cold email body + 5 subject variants."""
+    """
+    Generate a fully personalized cold email body + 5 subject variants.
+
+    ``tech_stack_summary`` is an optional string produced by Phase 3 tech-stack
+    detection (e.g. "WordPress site, jQuery frontend, no HTTPS").  When present
+    it is injected into the AI prompt so the email can reference the prospect's
+    current stack.  When absent the email falls back to generic copy — no
+    behaviour change for Phase 2.
+    """
 
     services_str = ", ".join(services_scraped) if services_scraped else "digital marketing"
     context_parts = [
@@ -76,6 +85,8 @@ async def generate_cold_email(
         context_parts.append(f"Founded: {founded_year}")
     if first_name:
         context_parts.append(f"Contact first name: {first_name}")
+    if tech_stack_summary:
+        context_parts.append(f"Current tech stack: {tech_stack_summary}")
 
     context = "\n".join(context_parts)
 

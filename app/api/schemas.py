@@ -13,9 +13,13 @@ from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator
 
 # ── Auth ─────────────────────────────────────────────────────────
 
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=12)  # SEC-003 fix: raised from 8 to 12
 
 
 class TokenResponse(BaseModel):
@@ -48,7 +52,7 @@ class UserResponse(BaseModel):
 class LeadCreate(BaseModel):
     company_name: str = Field(min_length=1, max_length=255)
     website_url: str = Field(min_length=5)
-    country: str = Field(pattern="^(USA|UK)$")
+    country: str = Field(pattern="^(USA|UK|EU|DE|FR|NL|BE|ES)$")
     primary_email: Optional[EmailStr] = None
     phone: Optional[str] = None
     linkedin_url: Optional[str] = None
@@ -57,11 +61,14 @@ class LeadCreate(BaseModel):
     employee_count_raw: Optional[str] = None
     founded_year: Optional[int] = Field(None, ge=1900, le=2030)
     services_offered: Optional[List[str]] = None
+    # DATA-003 fix: expose Phase 5 fields for manual lead creation
+    warm_lead: bool = False
+    manual_research_notes: Optional[str] = None
 
 
 class LeadStatusUpdate(BaseModel):
     status: str = Field(
-        pattern="^(new|contacted|awaiting_reply|interested|not_interested|"
+        pattern="^(new|contacted|awaiting_reply|interested|not_interested|needs_review|"
                 "need_info|meeting_booked|cold|unsubscribed|bounced|paused)$"
     )
     notes: Optional[str] = None
@@ -89,6 +96,21 @@ class LeadResponse(BaseModel):
     suppressed: bool
     suppression_reason: Optional[str]
     email_valid: Optional[bool]
+    # Quality scoring (req §3.4)
+    quality_score: Optional[float] = None
+    quality_tier: Optional[str] = None
+    quality_score_breakdown: Optional[Dict[str, Any]] = None
+    scored_at: Optional[datetime] = None
+    # Directory-sourced enrichment (req §2.9)
+    hourly_rate_range: Optional[str] = None
+    min_project_size: Optional[str] = None
+    tech_specializations: Optional[List[str]] = None
+    team_size_range: Optional[str] = None
+    rating: Optional[float] = None
+    review_count: Optional[int] = None
+    # Phase 5 warm-lead fields
+    warm_lead: bool = False
+    manual_research_notes: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -220,11 +242,49 @@ class ScraperStatus(BaseModel):
     emails_found_total: int
 
 
+class CaseStudyResearchRequest(BaseModel):
+    """req Phase 5 — trigger on-demand case-study research."""
+    platforms: Optional[List[str]] = None   # None = all three platforms
+    country: str = Field(default="USA", pattern="^(USA|UK|EU|DE|FR|NL|BE|ES)$")
+
+    @field_validator("platforms")
+    @classmethod
+    def validate_platforms(cls, v):
+        if v is None:
+            return v
+        allowed = {"toptal", "arc_dev", "gun_io"}
+        for p in v:
+            if p not in allowed:
+                raise ValueError(f"Unknown platform: {p}. Must be one of {allowed}")
+        return v
+
+
+class CaseStudyResearchResponse(BaseModel):
+    task_id: str
+    message: str
+    platforms: Optional[List[str]] = None
+
+
+class LeadRescoreResponse(BaseModel):
+    lead_id: str
+    score: float
+    tier: str
+    campaign_status: Optional[str] = None
+
+
+class ScoringConfigUpdate(BaseModel):
+    """req §3.6 — PATCH /api/v1/admin/scoring-config (Phase 2)"""
+    min_score: Optional[float] = Field(None, ge=0, le=100)
+    target_employee_min: Optional[int] = Field(None, ge=1)
+    target_employee_max: Optional[int] = Field(None, ge=1)
+    weights: Optional[Dict[str, float]] = None
+
+
 # ── Scraper ──────────────────────────────────────────────────────
 
 class ScraperRunRequest(BaseModel):
-    platform: str = Field(pattern="^(yelp|clutch|yellowpages|all)$")
-    country: str = Field(default="USA", pattern="^(USA|UK)$")
+    platform: str = Field(pattern="^(yelp|clutch|yellowpages|goodfirms|topdevelopers|designrush|sortlist|all)$")
+    country: str = Field(default="USA", pattern="^(USA|UK|EU|DE|FR|NL|BE|ES)$")
 
 
 class ScraperRunResponse(BaseModel):

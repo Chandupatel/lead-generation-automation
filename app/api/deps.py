@@ -89,14 +89,25 @@ def require_admin():
 
 import redis.asyncio as aioredis
 
-_redis_client: Optional[aioredis.Redis] = None
+# PERF-003 fix: use connection pool (thread-safe) instead of a global mutable singleton.
+# The pool is created once at module load and handles concurrent connections safely.
+_redis_pool: Optional[aioredis.ConnectionPool] = None
+
+
+def _get_pool() -> aioredis.ConnectionPool:
+    global _redis_pool
+    if _redis_pool is None:
+        _redis_pool = aioredis.ConnectionPool.from_url(
+            settings.REDIS_URL,
+            decode_responses=True,
+            max_connections=20,
+        )
+    return _redis_pool
 
 
 def get_redis() -> aioredis.Redis:
-    global _redis_client
-    if _redis_client is None:
-        _redis_client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
-    return _redis_client
+    """Return a Redis client backed by a shared connection pool (thread-safe)."""
+    return aioredis.Redis(connection_pool=_get_pool())
 
 
 async def rate_limit(

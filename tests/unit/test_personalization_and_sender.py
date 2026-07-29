@@ -30,9 +30,10 @@ class TestPersonalization:
         mock_body = "Noticed you specialize in SEO. We help agencies like yours..."
         mock_subjects = '{"subjects": ["Test sub 1", "Test sub 2", "Test sub 3", "Test sub 4", "Test sub 5"]}'
 
-        with patch("app.modules.ai_engine.provider._call_groq") as mock_groq:
-            mock_groq.side_effect = [mock_body, mock_subjects]
-
+        with patch("app.modules.ai_engine.personalization.call_ai",
+                   new=AsyncMock(return_value=mock_body)), \
+             patch("app.modules.ai_engine.personalization.call_ai_json",
+                   new=AsyncMock(return_value={"subjects": ["Test sub 1", "Test sub 2", "Test sub 3", "Test sub 4", "Test sub 5"]})):
             from app.modules.ai_engine.personalization import generate_cold_email
             result = await generate_cold_email(
                 company_name="Apex Digital",
@@ -50,7 +51,8 @@ class TestPersonalization:
     async def test_generate_followup_uses_correct_step(self):
         mock_body = "Just circling back on my last note..."
 
-        with patch("app.modules.ai_engine.provider._call_groq", return_value=mock_body):
+        with patch("app.modules.ai_engine.personalization.call_ai",
+                   new=AsyncMock(return_value=mock_body)):
             from app.modules.ai_engine.personalization import generate_followup_email
             result = await generate_followup_email(
                 company_name="TestCo",

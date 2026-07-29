@@ -87,6 +87,26 @@ class Settings(BaseSettings):
     PROXY_LIST: str = ""
     SCRAPER_PAGE_TIMEOUT_MS: int = 30000
     SCRAPER_MAX_PAGES: int = 5
+    # robots.txt enforcement (req §5.4). Leave enabled — disabling it means
+    # scraping paths the site operator has explicitly asked crawlers to skip.
+    # Lead quality scoring (req §3.7)
+    LEAD_QUALITY_MIN_SCORE: float = 60.0
+    LEAD_TARGET_EMPLOYEE_MIN: int = 5
+    LEAD_TARGET_EMPLOYEE_MAX: int = 200
+    # Optional JSON override of scoring weights, e.g.:
+    # '{"industry_match":0.25,"company_size":0.10,"website_quality":0.15,
+    #   "tech_stack":0.20,"review_signal":0.10,"hiring_intent":0.10,"email_deliverable":0.10}'
+    LEAD_SCORING_WEIGHTS: str = ""
+
+    # Tech stack detection (req §4.8)
+    TECH_STACK_SCAN_TIMEOUT_MS: int = 15000
+    TECH_STACK_ENABLE_BUILTWITH_FALLBACK: bool = False
+    TECH_STACK_IGNORE_SSL_ERRORS: bool = False  # PERF-002: only enable if needed for old sites
+    BUILTWITH_API_KEY: Optional[str] = None    # only needed if fallback enabled
+
+    SCRAPER_RESPECT_ROBOTS: bool = True
+    # Niche directories get a slower floor than the global default (req §2.4).
+    SCRAPER_SLOW_DOMAIN_MIN_DELAY_S: float = 5.0
 
     @property
     def proxy_list(self) -> List[str]:

@@ -100,7 +100,8 @@ class TestClassifyReply:
     async def test_classifies_interested(self, mock_groq):
         mock_groq.return_value = '{"classification": "interested", "confidence": 0.92, "rationale": "Explicitly asked for a call"}'
 
-        with patch("app.modules.ai_engine.provider._call_groq", return_value=mock_groq.return_value):
+        with patch("app.modules.ai_engine.classifier.call_ai_json",
+                   new=AsyncMock(return_value={"classification": "interested", "confidence": 0.92, "rationale": "Explicitly asked for a call"})):
             result = await classify_reply("This sounds great! Let's set up a call this week.")
 
         assert result.classification == ReplyClassificationEnum.INTERESTED
@@ -110,7 +111,8 @@ class TestClassifyReply:
     async def test_flags_low_confidence_for_review(self, mock_groq):
         mock_groq.return_value = '{"classification": "interested", "confidence": 0.50, "rationale": "Unclear"}'
 
-        with patch("app.modules.ai_engine.provider._call_groq", return_value=mock_groq.return_value):
+        with patch("app.modules.ai_engine.classifier.call_ai_json",
+                   new=AsyncMock(return_value={"classification": "interested", "confidence": 0.50, "rationale": "Unclear"})):
             result = await classify_reply("Maybe... I'm not sure.")
 
         assert result.needs_human_review

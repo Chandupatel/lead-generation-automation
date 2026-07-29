@@ -33,6 +33,18 @@ def _get_scraper(platform: str):
     elif platform == "yellowpages":
         from app.modules.scraper.yellowpages import YellowPagesScraper
         return YellowPagesScraper()
+    elif platform == "goodfirms":
+        from app.modules.scraper.goodfirms import GoodFirmsScraper
+        return GoodFirmsScraper()
+    elif platform == "topdevelopers":
+        from app.modules.scraper.topdevelopers import TopDevelopersScraper
+        return TopDevelopersScraper()
+    elif platform == "designrush":
+        from app.modules.scraper.designrush import DesignRushScraper
+        return DesignRushScraper()
+    elif platform == "sortlist":
+        from app.modules.scraper.sortlist import SortlistScraper
+        return SortlistScraper()
     else:
         raise ValueError(f"Unknown platform: {platform}")
 
@@ -116,8 +128,14 @@ def run_scraper_task(self, platform: str, country: str = "USA") -> dict:
                     run.emails_found = email_count
                     run.error_message = error_msg
 
-        # Trigger sheets sync
-        sync_leads_to_sheets_task.delay()
+        # Trigger pipeline: tech-stack detection → scoring → sheets sync (req §5.6)
+        from app.workers.tasks.enrichment_tasks import scan_unscanned_leads_task
+        from app.workers.tasks.scoring_tasks import score_new_leads_task
+        scan_unscanned_leads_task.apply_async(
+            link=score_new_leads_task.signature().set(
+                link=sync_leads_to_sheets_task.signature()
+            )
+        )
 
         return {
             "platform": platform,

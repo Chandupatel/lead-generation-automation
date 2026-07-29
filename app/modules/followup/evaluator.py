@@ -32,6 +32,7 @@ TERMINAL_STATUSES = {
     CampaignStatusEnum.BOUNCED,
     CampaignStatusEnum.COLD,
     CampaignStatusEnum.PAUSED,
+    CampaignStatusEnum.NEEDS_REVIEW,  # held for human review; not in email sequence
 }
 
 # States eligible for follow-up evaluation
@@ -49,7 +50,15 @@ class FollowupEvaluator:
 
     def __init__(self, db: AsyncSession):
         self.db = db
-        self.now = datetime.now(tz=timezone.utc)
+        # NOTE: do not cache self.now at __init__ — _evaluate_campaign
+        # needs the real current time each call, not a frozen value.
+        # Use self._now property instead.
+
+
+    @property
+    def _now(self) -> datetime:
+        """Always return the real current UTC time (never frozen at init)."""
+        return datetime.now(tz=timezone.utc)
 
     async def get_campaigns_due_for_followup(self) -> List[Tuple[OutreachCampaign, int]]:
         """
@@ -99,7 +108,7 @@ class FollowupEvaluator:
         if last_contact.tzinfo is None:
             last_contact = last_contact.replace(tzinfo=timezone.utc)
 
-        days_elapsed = (self.now - last_contact).days
+        days_elapsed = (self._now - last_contact).days
         step = campaign.current_step
 
         # Step 1 (initial) was sent → check for follow-up 1 at Day 4
@@ -124,7 +133,7 @@ class FollowupEvaluator:
         campaign = await self.db.get(OutreachCampaign, campaign_id)
         if campaign:
             campaign.status = CampaignStatusEnum.COLD
-            campaign.updated_at = self.now
+            campaign.updated_at = self._now
             logger.info("campaign_marked_cold", campaign_id=str(campaign_id))
 
     async def advance_campaign_step(
@@ -136,9 +145,9 @@ class FollowupEvaluator:
         campaign = await self.db.get(OutreachCampaign, campaign_id)
         if campaign:
             campaign.current_step = new_step
-            campaign.last_contacted_at = self.now
+            campaign.last_contacted_at = self._now
             campaign.status = CampaignStatusEnum.AWAITING_REPLY
-            campaign.updated_at = self.now
+            campaign.updated_at = self._now
 
 
 async def get_campaigns_needing_initial_email(
